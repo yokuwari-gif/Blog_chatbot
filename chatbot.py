@@ -1,12 +1,35 @@
 import hmac
+import random
+import time
+from urllib.parse import urlparse
 
 import streamlit as st
 import google.generativeai as genai
 import requests
 from bs4 import BeautifulSoup
-import re
 
 from gemini_client import build_chatbot_user_prompt, get_system_instruction
+
+USER_AGENTS = [
+    (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"
+    ),
+    (
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/121.0.0.0 Safari/537.36"
+    ),
+    (
+        "Mozilla/5.0 (iPhone; CPU iPhone OS 17_3 like Mac OS X) AppleWebKit/605.1.15 "
+        "(KHTML, like Gecko) Version/17.2 Mobile/15E148 Safari/604.1"
+    ),
+    (
+        "Mozilla/5.0 (Linux; Android 14; SM-S918N) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/122.0.0.0 Mobile Safari/537.36"
+    ),
+]
+
+REVIEW_KEYWORDS = ("좋아요", "아쉬워요", "배송", "사용", "진짜", "한달")
 
 # ==========================================
 # 1. 초기 보안 및 API 설정
@@ -48,42 +71,127 @@ if not st.session_state.authenticated:
 # ==========================================
 # 2. 네이버 쇼핑 리뷰 크롤링 함수 (환각 방지용 데이터 수집)
 # ==========================================
-def fetch_naver_reviews(url, product_name):
+def _build_request_headers() -> dict[str, str]:
+    return {
+        "User-Agent": random.choice(USER_AGENTS),
+        "Accept-Language": "ko-KR,ko;q=0.9,en-US;q=0.8,en;q=0.7",
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Referer": "https://www.naver.com/",
+        "Connection": "keep-alive",
+    }
+
+
+def _to_mobile_candidate_urls(url: str) -> list[str]:
+    """PC 쇼핑 URL을 모바일 후보 URL로 변환해 순차 시도 목록을 만든다."""
+    parsed = urlparse(url.strip())
+    if not parsed.netloc:
+        return [url.strip()]
+
+    host = parsed.netloc.lower()
+    path_query = parsed.path + (f"?{parsed.query}" if parsed.query else "")
+    candidates: list[str] = [url.strip()]
+
+    if host == "shopping.naver.com":
+        candidates.append(f"{parsed.scheme}://mshopping.naver.com{path_query}")
+        candidates.append(f"{parsed.scheme}://msearch.shopping.naver.com{path_query}")
+        candidates.append(f"{parsed.scheme}://cr.shopping.naver.com{path_query}")
+    elif host == "smartstore.naver.com":
+        candidates.append(f"{parsed.scheme}://m.smartstore.naver.com{path_query}")
+
+    seen: set[str] = set()
+    unique: list[str] = []
+    for item in candidates:
+        if item not in seen:
+            seen.add(item)
+            unique.append(item)
+    return unique
+
+
+def _request_page_html(url: str) -> tuple[str | None, int | None, str | None]:
+    """단일 URL 요청. (html, status_code, error_message) 반환."""
+    time.sleep(random.uniform(1.0, 2.5))
+    try:
+        response = requests.get(
+            url,
+            headers=_build_request_headers(),
+            timeout=15,
+            allow_redirects=True,
+        )
+    except requests.Timeout:
+        return None, None, "요청 시간이 초과되었습니다."
+    except requests.RequestException as exc:
+        return None, None, f"네트워크 오류: {exc}"
+
+    if response.status_code == 429:
+        return None, 429, "HTTP 429 Too Many Requests — 요청이 일시적으로 제한되었습니다."
+    if response.status_code != 200:
+        return None, response.status_code, f"HTTP {response.status_code}"
+
+    content_type = response.headers.get("Content-Type", "")
+    if "text/html" not in content_type and "application/xhtml" not in content_type:
+        return None, response.status_code, f"HTML이 아닌 응답: {content_type}"
+
+    return response.text, response.status_code, None
+
+
+def _extract_reviews_from_html(html: str) -> list[str]:
+    soup = BeautifulSoup(html, "html.parser")
+    reviews: list[str] = []
+    seen: set[str] = set()
+
+    for text in soup.find_all(string=True):
+        clean_text = text.strip()
+        if len(clean_text) <= 20:
+            continue
+        if not any(keyword in clean_text for keyword in REVIEW_KEYWORDS):
+            continue
+        if clean_text in seen:
+            continue
+        seen.add(clean_text)
+        reviews.append(clean_text)
+
+    return reviews[:40]
+
+
+def fetch_naver_reviews(url: str, product_name: str) -> str:
     """
     입력된 네이버 쇼핑 URL에서 실제 리뷰 텍스트를 수집합니다.
-    기본 크롤링이 막힐 경우를 대비해 텍스트 데이터 추출 로직을 포함합니다.
+    429 발생 시 모바일 URL·랜덤 UA·지연 후 재시도합니다.
     """
-    headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-    }
-    try:
-        response = requests.get(url, headers=headers, timeout=10)
-        if response.status_code != 200:
-            return f"URL 접속에 실패했습니다. (코드: {response.status_code})"
-        
-        soup = BeautifulSoup(response.text, "html.parser")
-        
-        # 네이버 쇼핑 리뷰 클래스나 텍스트 영역 수집 (네이버 구조 변경에 대비해 텍스트 위주 추출)
-        # 실제 서비스 시에는 더 정밀한 크롤러(Playwright 등)로 고도화할 수 있습니다.
-        review_elements = soup.find_all(text=True)
-        reviews = []
-        
-        for text in review_elements:
-            clean_text = text.strip()
-            # 너무 짧거나 의미 없는 문장 필터링 및 리뷰 형태의 문장만 수집
-            if len(clean_text) > 20 and any(keyword in clean_text for keyword in ["좋아요", "아쉬워요", "배송", "사용", "진짜", "한달"]):
-                reviews.append(clean_text)
-                
-        # 중복 제거 및 최대 40개 문장으로 제한 (API 토큰 절약 및 핵심 요약용)
-        unique_reviews = list(set(reviews))[:40]
-        
-        if not unique_reviews:
-            return f"'{product_name}'에 대한 명확한 리뷰 텍스트를 페이지에서 추출하지 못했습니다. 기본 정보 위주로 분석합니다."
-            
-        return "\n".join(unique_reviews)
-        
-    except Exception as e:
-        return f"데이터를 가져오는 중 오류가 발생했습니다: {str(e)}"
+    if not url.strip():
+        return "URL이 비어 있습니다."
+
+    candidate_urls = _to_mobile_candidate_urls(url)
+    last_status: int | None = None
+    last_message = "알 수 없는 오류"
+
+    for index, candidate_url in enumerate(candidate_urls):
+        html, status_code, error_message = _request_page_html(candidate_url)
+
+        if html:
+            reviews = _extract_reviews_from_html(html)
+            if reviews:
+                return "\n".join(reviews)
+            last_message = "페이지는 열렸지만 리뷰 텍스트를 찾지 못했습니다."
+            continue
+
+        last_status = status_code
+        last_message = error_message or last_message
+
+        if status_code == 429 and index < len(candidate_urls) - 1:
+            time.sleep(random.uniform(2.0, 4.0))
+            continue
+
+    if last_status == 429:
+        return (
+            f"'{product_name}' 리뷰 수집 실패: 네이버 요청 제한(HTTP 429)입니다. "
+            "1~2분 후 다시 시도하거나 다른 상품 URL을 사용해 주세요."
+        )
+
+    if last_status is not None:
+        return f"'{product_name}' URL 접속 실패 (코드: {last_status}). {last_message}"
+
+    return f"'{product_name}' 데이터 수집 중 오류: {last_message}"
 
 
 def create_blog_model(system_instruction: str) -> genai.GenerativeModel:
