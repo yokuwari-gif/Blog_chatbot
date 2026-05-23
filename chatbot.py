@@ -6,7 +6,7 @@ import requests
 from bs4 import BeautifulSoup
 import re
 
-from gemini_client import SYSTEM_INSTRUCTION
+from gemini_client import build_chatbot_user_prompt, get_system_instruction
 
 # ==========================================
 # 1. 초기 보안 및 API 설정
@@ -85,16 +85,17 @@ def fetch_naver_reviews(url, product_name):
     except Exception as e:
         return f"데이터를 가져오는 중 오류가 발생했습니다: {str(e)}"
 
-# ==========================================
-# 3. 제미나이 모델 로드
-# ==========================================
-model = genai.GenerativeModel(
-    model_name="gemini-2.5-flash",
-    system_instruction=SYSTEM_INSTRUCTION
-)
+
+def create_blog_model(system_instruction: str) -> genai.GenerativeModel:
+    """체크박스 상태에 맞는 system_instruction으로 모델 생성."""
+    return genai.GenerativeModel(
+        model_name="gemini-2.5-flash",
+        system_instruction=system_instruction,
+    )
+
 
 # ==========================================
-# 4. 제미나이 스타일 UI 레이아웃 (스트림릿)
+# 3. 제미나이 스타일 UI 레이아웃 (스트림릿)
 # ==========================================
 # 좌측 사이드바 (히스토리 공간)
 with st.sidebar:
@@ -121,49 +122,42 @@ for chat in st.session_state.chat_history:
 with st.form("input_form", clear_on_submit=True):
     product_name = st.text_input("1. 분석할 제품명을 입력하세요 (예: 다이슨 Gen5지텍):")
     url_input = st.text_input("2. 네이버 쇼핑 커넥트 혹은 제품 상세 URL을 입력하세요:")
+    is_self_paid = st.checkbox(
+        "내돈내산 제품인가요? (체크 해제 시 협찬/제품 제공 톤으로 작성)",
+        value=True,
+    )
     submit_button = st.form_submit_button("전문 블로그 글 작성 시작")
 
 # 실행 로직
 if submit_button and product_name and url_input:
-    # 1. 사용자 질문을 UI에 먼저 띄움
-    user_message = f"**제품명**: {product_name}\n**URL**: {url_input}"
-    st.session_state.chat_history.append({"role": "user", "content": user_message, "display_title": product_name})
+    tone_label = "내돈내산" if is_self_paid else "협찬/제품 제공"
+    user_message = (
+        f"**제품명**: {product_name}\n"
+        f"**URL**: {url_input}\n"
+        f"**작성 톤**: {tone_label}"
+    )
+    st.session_state.chat_history.append(
+        {"role": "user", "content": user_message, "display_title": product_name}
+    )
     with st.chat_message("user"):
         st.markdown(user_message)
-        
-    # 2. 로딩 애니메이션과 함께 크롤링 및 AI 글쓰기 시작
+
     with st.chat_message("assistant"):
         with st.spinner("네이버 쇼핑에서 실제 리뷰를 수집하는 중..."):
             collected_reviews = fetch_naver_reviews(url_input, product_name)
-            
+
         with st.spinner("블로그 글 작성 중..."):
-            prompt = f"""
-            [요청]
-            수집된 리뷰만 보고, 실제 네이버 내돈내산 블로거처럼 쉽고 짧게 글 써 줘.
-
-            [제품명]
-            {product_name}
-
-            [URL]
-            {url_input}
-
-            [수집된 리뷰]
-            \"\"\"
-            {collected_reviews}
-            \"\"\"
-
-            - 일상적인 계기로 시작
-            - 스펙은 쉬운 말로, 짧은 문장·줄바꿈 많이
-            - 리뷰 기반 솔직한 단점 포함
-            - AI/광고 티 나는 표현 금지
-            """
-            
-            # AI 글 생성
+            model = create_blog_model(get_system_instruction(is_self_paid))
+            prompt = build_chatbot_user_prompt(
+                product_name,
+                url_input,
+                collected_reviews,
+                self_paid=is_self_paid,
+            )
             response = model.generate_content(prompt)
             ai_analysis = response.text
-            
-            # UI에 출력
+
             st.markdown(ai_analysis)
-            
-            # 히스토리에 저장
-            st.session_state.chat_history.append({"role": "assistant", "content": ai_analysis})
+            st.session_state.chat_history.append(
+                {"role": "assistant", "content": ai_analysis}
+            )
